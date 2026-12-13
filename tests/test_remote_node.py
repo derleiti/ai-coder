@@ -17,6 +17,7 @@ from aicoder.remote_node import (
     RemoteNode,
     execute_remote_read_tool,
     execute_remote_tool,
+    websocket_node_headers,
     websocket_node_url,
 )
 
@@ -54,7 +55,12 @@ class RemoteNodeTests(unittest.TestCase):
         url = websocket_node_url(session.base_url, session)
         self.assertTrue(url.startswith("wss://api.ailinux.me/v1/mcp/node/connect?"))
         self.assertIn("session_id=client-1", url)
-        self.assertIn("token=token+value", url)
+        self.assertNotIn("token", url)
+        self.assertNotIn("user_id", url)
+        self.assertNotIn("tier", url)
+        self.assertEqual(websocket_node_headers(session), {"Authorization": "Bearer token value"})
+        legacy = websocket_node_url(session.base_url, session, legacy_token_query=True)
+        self.assertIn("token=token+value", legacy)
 
     def test_remote_profile_is_read_only_by_default(self):
         self.assertEqual(
@@ -92,11 +98,13 @@ class RemoteNodeTests(unittest.TestCase):
                     "client_file_edit",
                     {"path": "new.txt", "operation": "create", "content": "created\n"},
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
                 blind = execute_remote_tool(
                     "client_file_edit",
                     {"path": "new.txt", "operation": "write", "content": "overwrite\n"},
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
             self.assertFalse(created["isError"])
             self.assertEqual((root / "new.txt").read_text(), "created\n")
@@ -124,6 +132,7 @@ class RemoteNodeTests(unittest.TestCase):
                         "new_text": "replacement",
                     },
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
             self.assertFalse(result["isError"])
             self.assertEqual(target.read_text(), "before\nreplacement\nafter\n")
@@ -146,11 +155,23 @@ class RemoteNodeTests(unittest.TestCase):
                     "client_file_edit",
                     {"path": "x.txt", "operation": "replace", "old_text": "same", "new_text": "new"},
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
             self.assertTrue(result["isError"])
             self.assertIn("exactly once", result["content"][0]["text"])
             self.assertEqual(target.read_text(), "same same")
             self.assertFalse((Path(config) / "backups").exists())
+
+    def test_remote_write_denied_by_local_approval_broker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch("aicoder.executor.get_state", return_value={"workspace_root": temp}):
+                denied = execute_remote_tool("client_file_edit",
+                    {"path": "new.txt", "operation": "create", "content": "x"},
+                    allow_writes=True, approve_write=lambda args: False)
+            self.assertTrue(denied["isError"])
+            self.assertIn("approval broker", denied["content"][0]["text"])
+            self.assertFalse((root / "new.txt").exists())
 
     def test_write_preview_identity_advertises_edit_only_when_opted_in(self):
         import asyncio
@@ -183,12 +204,14 @@ class RemoteNodeTests(unittest.TestCase):
                     "client_file_edit",
                     {**metadata, "path": "demo.txt", "operation": "replace", "old_text": "before", "new_text": "after"},
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
                 verified = execute_remote_tool("client_file_read", {**metadata, "path": "demo.txt"})
                 completed = execute_remote_tool(
                     "client_run_state",
                     {**metadata, "status": "completed", "response": "DONE: verified"},
                     allow_writes=True,
+                    approve_write=lambda args: True,
                 )
                 from aicoder.agent_plan import PlanStore
                 plan = PlanStore(Path(config) / "remote-plans").load(str(root), "remote-test-1")

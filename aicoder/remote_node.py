@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import socket
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from .executor import (
     run_file_tree,
     run_git_read,
 )
+from .privileges import PrivilegeBroker, assess_execution, format_request
 from .session_state import get_state
 from .workspace import active_workspace
 from .workspace_backup import snapshot_file
@@ -51,25 +53,48 @@ REMOTE_WRITE_OPERATIONS = {"create", "replace"}
 REMOTE_PLAN_RUNTIME = "remote-antigravity-light"
 
 
-def websocket_node_url(base_url: str, session: Session) -> str:
-    """Build the authenticated MCP-node URL from the configured TriForce URL."""
+def websocket_node_url(base_url: str, session: Session, *, legacy_token_query: bool = False) -> str:
+    """Build the MCP-node URL; credentials travel in the Authorization header.
+
+    ``legacy_token_query`` is only a fallback for TriForce servers that do not
+    yet read the Authorization header on the node WebSocket. Identity and tier
+    are resolved server-side from the token, never from client claims.
+    """
     parsed = urlsplit(base_url.rstrip("/"))
     if parsed.scheme not in {"http", "https", "ws", "wss"}:
         raise ValueError(f"unsupported TriForce URL scheme: {parsed.scheme}")
     scheme = "wss" if parsed.scheme in {"https", "wss"} else "ws"
-    base_path = parsed.path.rstrip("/")
-    path = f"{base_path}/v1/mcp/node/connect"
-    query = urlencode({
-        "token": session.token,
-        "session_id": session.client_id or "aicoder",
-        "machine_id": socket.gethostname(),
-        "user_id": session.user_id,
-        "tier": session.tier,
-        "client_version": __version__,
-        "mode": "full",
-    })
-    return urlunsplit((scheme, parsed.netloc, path, query, ""))
+    path = f"{parsed.path.rstrip('/')}/v1/mcp/node/connect"
+    params = {"session_id": session.client_id or "aicoder", "machine_id": socket.gethostname(),
+              "client_version": __version__, "mode": "full"}
+    if legacy_token_query:
+        params["token"] = session.token
+    return urlunsplit((scheme, parsed.netloc, path, urlencode(params), ""))
 
+
+def websocket_node_headers(session: Session) -> dict[str, str]:
+    return {"Authorization": f"Bearer {session.token}"}
+
+
+def _approve_remote_write(arguments: dict[str, Any]) -> bool:
+    """Run a remote write through the local approval broker (fail-closed)."""
+    args = dict(arguments or {})
+    args.setdefault("reason", "Remote file edit requested via TriForce node")
+    risk = assess_execution("file_edit", args)
+    mode = get_state().get("approval_mode", "ask")
+    interactive = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    decision = PrivilegeBroker.evaluate(mode, risk, headless=not interactive)
+    if decision.automatic:
+        return True
+    if decision.denied or not interactive:
+        return False
+    print(format_request(risk), file=sys.stderr)
+    print(f"  Remote  : client_file_edit {args.get('operation','')} {args.get('path','')}", file=sys.stderr)
+    try:
+        confirm = input("  Einmal erlauben? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return confirm in {"y", "yes", "j", "ja"}
 
 
 def _remote_plan_store() -> PlanStore:
@@ -239,6 +264,7 @@ def execute_remote_tool(
     arguments: dict[str, Any],
     *,
     allow_writes: bool = False,
+    approve_write=None,
 ) -> dict[str, Any]:
     """Execute one allowlisted remote operation inside the active workspace."""
     args = dict(arguments or {})
@@ -259,6 +285,11 @@ def execute_remote_tool(
     if name in REMOTE_WRITE_TOOLS:
         if not allow_writes:
             result = _tool_text(f"remote read-only profile blocks tool: {name}", True)
+            _update_remote_plan(metadata_args, tool=name, is_error=True)
+            return result
+        approve = approve_write or _approve_remote_write
+        if not approve(args):
+            result = _tool_text("remote write denied by local approval broker", True)
             _update_remote_plan(metadata_args, tool=name, is_error=True)
             return result
         result = _execute_remote_write(args)
@@ -388,28 +419,33 @@ class RemoteNode:
             raise RuntimeError("remote-node requires the 'websockets' package") from exc
 
         url = websocket_node_url(self.base_url, self.session)
-        async with websockets.connect(
-            url,
-            ping_interval=20,
-            ping_timeout=20,
-            close_timeout=5,
-            max_size=2 * 1024 * 1024,
-        ) as websocket:
-            heartbeat = asyncio.create_task(self._heartbeat(websocket))
-            try:
-                async for raw in websocket:
-                    try:
-                        message = json.loads(raw)
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    if isinstance(message, dict):
-                        await self._handle(websocket, message)
-            finally:
-                heartbeat.cancel()
+        try:
+            connection = websockets.connect(url, additional_headers=websocket_node_headers(self.session),
+                ping_interval=20, ping_timeout=20, close_timeout=5, max_size=2 * 1024 * 1024)
+            websocket = await connection.__aenter__()
+        except Exception:
+            # Older TriForce servers only read the token from the query string.
+            print("TriForce node rejected header auth; retrying with legacy token query", file=sys.stderr)
+            legacy_url = websocket_node_url(self.base_url, self.session, legacy_token_query=True)
+            connection = websockets.connect(legacy_url, ping_interval=20, ping_timeout=20,
+                close_timeout=5, max_size=2 * 1024 * 1024)
+            websocket = await connection.__aenter__()
+        heartbeat = asyncio.create_task(self._heartbeat(websocket))
+        try:
+            async for raw in websocket:
                 try:
-                    await heartbeat
-                except asyncio.CancelledError:
-                    pass
+                    message = json.loads(raw)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if isinstance(message, dict):
+                    await self._handle(websocket, message)
+        finally:
+            heartbeat.cancel()
+            try:
+                await heartbeat
+            except asyncio.CancelledError:
+                pass
+            await connection.__aexit__(None, None, None)
 
 
 def run_remote_node(*, allow_writes: bool = False) -> None:
