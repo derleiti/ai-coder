@@ -1,3 +1,9 @@
+## v1.6.0 (2026-12-13)
+
+- Refresh release: move the TriForce node session token out of the WebSocket query URL into the Authorization header (legacy query fallback for older servers), and stop sending client-claimed user_id/tier.
+- Route remote client_file_edit writes through the local approval broker; allow_writes remains a prerequisite and headless denial fails closed.
+- Keep the release version consistent across Python, Debian, AUR and command-line metadata.
+
 ## v1.5.4 (2026-11-11)
 
 - Update build dependency to setuptools >=84.2.1 after successful CI and security checks.
