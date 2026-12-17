@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -34,6 +35,15 @@ set -eu
 test "$1" = clone
 printf '%s\n' "$@" > "$HOME/clone-args"
 test "$MOCK_CLONE" != fail || exit 42
+if [ "$MOCK_CLONE" = held ]; then
+    touch "$HOME/clone-started"
+    for ((attempt=0; attempt<500; attempt++)); do
+        [ ! -e "$HOME/release-clone" ] || break
+        sleep 0.02
+    done
+    test -e "$HOME/release-clone" || exit 46
+    MOCK_CLONE=good
+fi
 target="${!#}"
 mkdir -p "$target"
 if [ "$MOCK_CLONE" = good ]; then
@@ -127,6 +137,7 @@ def test_termux_first_install_builds_working_wrapper(termux):
     assert run.returncode == 0, run.stderr
     assert run.stdout == "new source\n"
     assert not list((home / ".local/lib").glob(".aicoder-update.*"))
+    assert not (home / ".local/lib/.aicoder-install.lock").exists()
 
 
 @pytest.mark.parametrize(("clone", "move", "code"), [
@@ -183,3 +194,57 @@ def test_termux_failed_first_clone_leaves_no_partial_install(termux):
     assert not (home / ".local/lib/aicoder-src").exists()
     assert not (home / ".local/bin/aicoder").exists()
     assert not list((home / ".local/lib").glob(".aicoder-update.*"))
+    assert not (home / ".local/lib/.aicoder-install.lock").exists()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_termux_overlapping_installer_cannot_touch_active_install(termux, interrupt):
+    home, env = termux
+    source, wrapper = old_dirty_install(home)
+    previous_wrapper = wrapper.read_bytes()
+    with subprocess.Popen(
+        [BASH, str(INSTALLER)],
+        env={**env, "MOCK_CLONE": "held", "MOCK_MOVE": "good"},
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as first:
+        try:
+            deadline = time.monotonic() + 5
+            while not (home / "clone-started").exists() and time.monotonic() < deadline:
+                if first.poll() is not None:
+                    break
+                time.sleep(0.01)
+            assert (home / "clone-started").exists(), "first installer did not reach clone"
+            second = run_install(termux)
+            assert second.returncode == 1
+            assert ".aicoder-install.lock" in second.stderr
+            assert_dirty_source(source)
+            assert wrapper.read_bytes() == previous_wrapper
+            if interrupt:
+                first.terminate()
+        finally:
+            (home / "release-clone").touch()
+        _, first_error = first.communicate(timeout=10)
+
+    assert first.returncode == (143 if interrupt else 0), first_error
+    assert not (source.parent / ".aicoder-install.lock").exists()
+    if interrupt:
+        assert_dirty_source(source)
+        assert wrapper.read_bytes() == previous_wrapper
+    else:
+        assert (source / "aicoder/__main__.py").read_text() == 'print("new source")\n'
+
+
+def test_termux_does_not_override_an_existing_lock(termux):
+    home, _ = termux
+    source, wrapper = old_dirty_install(home)
+    previous_wrapper = wrapper.read_bytes()
+    lock = source.parent / ".aicoder-install.lock"
+    lock.mkdir()
+    result = run_install(termux)
+    assert result.returncode == 1
+    assert lock.is_dir()
+    assert not (home / "clone-args").exists()
+    assert_dirty_source(source)
+    assert wrapper.read_bytes() == previous_wrapper

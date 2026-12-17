@@ -16,42 +16,28 @@ echo "║   AILinux Agent für Android          ║"
 echo "╚══════════════════════════════════════╝"
 echo -e "${NC}"
 
-# Deps installieren
-echo -e "${CYAN}[1/4] Pakete installieren...${NC}"
-pkg update -y -q
-pkg install -y python git curl openssl-tool
-
-# Optional official Mistral Vibe runtime. AICoder itself works without uv;
-# Termux uses its native uv package, never a glibc Linux bootstrap binary.
-if ! command -v uv >/dev/null 2>&1; then
-    if pkg install -y uv && uv --version >/dev/null 2>&1; then
-        echo -e "${GREEN}uv: Mistral-Vibe-Abhaengigkeit installiert.${NC}"
-    else
-        echo -e "${RED}Hinweis: uv nicht verfuegbar; nur Mistral Vibe bleibt deaktiviert.${NC}"
-    fi
+# Separate installer runs must not move each other's source or launcher.
+if [[ "${HOME:-}" != /* || ! -d "$HOME" || "$HOME" == / ]]; then
+    echo "Installation abgebrochen: HOME-Verzeichnis ungueltig." >&2
+    exit 1
 fi
-
-# ai-coder deps (kein pip upgrade — kaputt in Termux)
-echo -e "${CYAN}[2/4] Python-Deps installieren...${NC}"
-PYTHONPATH="" pip3 install --quiet httpx rich typer certifi urllib3 markdown prompt-toolkit 2>/dev/null || \
-  PYTHONPATH="" pip install --quiet httpx rich typer certifi urllib3 markdown prompt-toolkit
-
-echo -e "${CYAN}[3/4] ai-coder holen...${NC}" 
-
-# Source neben der bestehenden Installation vorbereiten.
 INSTALL_DIR="$HOME/.local/lib/aicoder-src"
 BIN_DIR="$HOME/.local/bin"
 WRAPPER_PATH="$BIN_DIR/aicoder"
-mkdir -p -- "${INSTALL_DIR%/*}" "$BIN_DIR"
-STAGE=$(mktemp -d "${INSTALL_DIR%/*}/.aicoder-update.XXXXXX")
-PREVIOUS="$STAGE/previous-source"
+LOCK_DIR="${INSTALL_DIR%/*}/.aicoder-install.lock"
+mkdir -p -- "${INSTALL_DIR%/*}"
+if ! mkdir -- "$LOCK_DIR"; then
+    echo "Installation blockiert: $LOCK_DIR" >&2
+    echo "Laeuft kein Installer mehr, pruefe zuerst die Sicherungen und entferne nur das leere Sperrverzeichnis." >&2
+    exit 1
+fi
+STAGE=
+PREVIOUS=
 WRAPPER_STAGE=
 PROMOTING=0
 INSTALLED=0
 
 cleanup_update() {
-    local rc=$?
-    trap - EXIT INT TERM
     if [ "$INSTALLED" -eq 0 ]; then
         # A successful same-directory wrapper rename commits the update.
         if [ "$PROMOTING" -eq 1 ] && [ -n "$WRAPPER_STAGE" ] &&
@@ -76,12 +62,46 @@ cleanup_update() {
     else
         rm -rf -- "$STAGE"
     fi
-    return "$rc"
 }
-trap cleanup_update EXIT
+finish_update() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if [ -n "$STAGE" ]; then cleanup_update || true; fi
+    if ! rmdir -- "$LOCK_DIR"; then
+        echo "Sperrverzeichnis konnte nicht aufgeloest werden: $LOCK_DIR" >&2
+    fi
+    exit "$rc"
+}
+trap finish_update EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Deps installieren
+echo -e "${CYAN}[1/4] Pakete installieren...${NC}"
+pkg update -y -q
+pkg install -y python git curl openssl-tool
+
+# Optional official Mistral Vibe runtime. AICoder itself works without uv;
+# Termux uses its native uv package, never a glibc Linux bootstrap binary.
+if ! command -v uv >/dev/null 2>&1; then
+    if pkg install -y uv && uv --version >/dev/null 2>&1; then
+        echo -e "${GREEN}uv: Mistral-Vibe-Abhaengigkeit installiert.${NC}"
+    else
+        echo -e "${RED}Hinweis: uv nicht verfuegbar; nur Mistral Vibe bleibt deaktiviert.${NC}"
+    fi
+fi
+
+# ai-coder deps (kein pip upgrade — kaputt in Termux)
+echo -e "${CYAN}[2/4] Python-Deps installieren...${NC}"
+PYTHONPATH="" pip3 install --quiet httpx rich typer certifi urllib3 markdown prompt-toolkit 2>/dev/null || \
+  PYTHONPATH="" pip install --quiet httpx rich typer certifi urllib3 markdown prompt-toolkit
+
+echo -e "${CYAN}[3/4] ai-coder holen...${NC}"
+
+# Source neben der bestehenden Installation vorbereiten.
+mkdir -p -- "$BIN_DIR"
+STAGE=$(mktemp -d "${INSTALL_DIR%/*}/.aicoder-update.XXXXXX")
+PREVIOUS="$STAGE/previous-source"
 AICODER_REF="${AICODER_REF:-master}"
 git clone --depth=1 --branch "$AICODER_REF" -q \
   https://github.com/derleiti/ai-coder.git "$STAGE/candidate"
